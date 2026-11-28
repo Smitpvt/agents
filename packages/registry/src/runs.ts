@@ -36,6 +36,7 @@ import {
 	isNull,
 	lt,
 	lte,
+	min,
 	or,
 	sql,
 	sum,
@@ -601,6 +602,16 @@ export function runningRuns(db: Db, now: number): number {
 		.all().length;
 }
 
+/** When the oldest run still going reaches its timeout, for the registry's maintenance alarm. */
+export function nextRunExpiryAt(db: Db): number | null {
+	const row = db
+		.select({ startedAt: min(runs.startedAt) })
+		.from(runs)
+		.where(sql`${runs.status} = 'running'`)
+		.get();
+	return row?.startedAt == null ? null : Number(row.startedAt) + RUN_TIMEOUT;
+}
+
 /**
  * Marks runs that reached the longest a turn can go on as interrupted. The runtime closes
  * the runs a restart cut short when its conversation wakes again, but a conversation nobody opens
@@ -618,7 +629,7 @@ export function expireRuns(
 			// the budget it held stays spent instead of vanishing.
 			cost: sql`coalesce(${runs.cost}, ${runs.reservedCost})`,
 		})
-		.where(and(eq(runs.status, "running"), lte(runs.startedAt, now - RUN_TIMEOUT)))
+		.where(and(sql`${runs.status} = 'running'`, lte(runs.startedAt, now - RUN_TIMEOUT)))
 		.returning({ id: runs.id, startedAt: runs.startedAt, trackReport: runs.trackReport })
 		.all();
 }

@@ -416,6 +416,7 @@ import {
 	listNestedRuns,
 	listReplays,
 	listRuns,
+	nextRunExpiryAt,
 	providerCost,
 	providerReserved,
 	recordRunPullRequest,
@@ -1687,7 +1688,7 @@ export class RegistryDO extends DurableObject {
 		if ("status" in prepared) return this.#write(() => decline(prepared));
 		// The limits decide again as the run begins: other turns may have begun while this one
 		// awaited.
-		return this.#write(() => {
+		const turn = this.#write((): ConversationTurn | ProviderRefusal => {
 			if (agentPause(this.#db, agent.agentId)) return decline(refused(PAUSED_AGENT));
 			const cap = this.#providerAdmissionRefusal(agent);
 			if (cap) return decline(cap);
@@ -1710,6 +1711,8 @@ export class RegistryDO extends DurableObject {
 			);
 			return { ...prepared, runId, origin: parties.replayOf === null ? "person" : "replay" };
 		});
+		if (!("status" in turn)) await this.#scheduleAlarm();
+		return turn;
 	}
 
 	/**
@@ -1825,6 +1828,7 @@ export class RegistryDO extends DurableObject {
 			};
 		});
 		this.#publishTrackReports(queued, report);
+		if (!("status" in result)) await this.#scheduleAlarm();
 		return result;
 	}
 
@@ -2023,7 +2027,7 @@ export class RegistryDO extends DurableObject {
 		const prepared = await this.#prepareTurn(conversation, plan.agent, plan.position, true);
 		if ("status" in prepared) return settle(prepared);
 		const { startedBy } = parties;
-		return this.#write(() => {
+		const turn = this.#write(() => {
 			// A retry may have taken the task over while the key was opened.
 			if (!outsideTaskOf(this.#db, conversation)) {
 				return refused("This task has had its run already");
@@ -2060,6 +2064,8 @@ export class RegistryDO extends DurableObject {
 			settleOutsideTask(this.#db, conversation, { runId });
 			return { ...prepared, runId };
 		});
+		if (!("status" in turn)) await this.#scheduleAlarm();
+		return turn;
 	}
 
 	/** Who answers a conversation's turn: its agent, or its team's lead, as they are now. */
@@ -2097,7 +2103,7 @@ export class RegistryDO extends DurableObject {
 		if ("status" in prepared) return refused(prepared.message);
 		// The graphs and the limits decide as the run begins, since they may have changed while the
 		// key was opened, and other nested turns may have begun.
-		return this.#write(() => {
+		const turn = this.#write((): ConversationTurn | ProviderRefusal => {
 			const now = nestedTurnPlan(this.#db, via);
 			if ("refused" in now) return refused(now.refused);
 			if (now.agent.agentId !== plan.agent.agentId) {
@@ -2135,6 +2141,8 @@ export class RegistryDO extends DurableObject {
 			);
 			return { ...prepared, runId, origin: "edge" };
 		});
+		if (!("status" in turn)) await this.#scheduleAlarm();
+		return turn;
 	}
 
 	/**
@@ -2148,6 +2156,7 @@ export class RegistryDO extends DurableObject {
 		tools: boolean,
 		review?: SandboxRepository,
 	): Promise<Omit<ConversationTurn, "runId"> | TurnRefusal> {
+		this.#sweepExpiredRuns();
 		const { provider } = agent;
 		const standIn = this.standInTurns();
 		// The runtime's stand-in answers a stand-in turn, so it needs no provider's key or offer.
@@ -2250,6 +2259,9 @@ export class RegistryDO extends DurableObject {
 				: [],
 		);
 		const mcpServers = this.#write(() => turnServers(this.#db, servers, environment, sandbox));
+		// The preparation may have waited on keys and servers. Sweep again just before the caller's
+		// synchronous admission write, so a stale reservation cannot survive its timeout there.
+		this.#sweepExpiredRuns();
 		return {
 			agent,
 			key: opened.key,
@@ -2486,13 +2498,12 @@ export class RegistryDO extends DurableObject {
 		let minutesPassed: SandboxMinutesPassed[] = [];
 		let capPassed: ModelKeyCapPassed[] = [];
 		let usageChecks: { month: UtcMonth; now: number }[] = [];
-		let reviewsQueued = false;
 		const closed = this.#write(() => {
 			if (!finishRun(this.#db, run, data)) return false;
 			const ended = Date.now();
 			// A review's run settles its row; a run that recorded a pull request makes its reviews.
 			finishReviewRun(this.#db, run, data, ended);
-			reviewsQueued = queueReviews(this.#db, run, ended) > 0;
+			queueReviews(this.#db, run, ended);
 			const reporting = this.#db
 				.select({ association: schema.runs.trackReport, startedAt: schema.runs.startedAt })
 				.from(schema.runs)
@@ -2525,8 +2536,8 @@ export class RegistryDO extends DurableObject {
 			return true;
 		});
 		this.#publishTrackReports(report);
-		// The alarm admits what was queued; it is set here, since this answers synchronously.
-		if (reviewsQueued) this.ctx.waitUntil(this.#scheduleAlarm());
+		// The alarm admits what was queued, and a finished run no longer needs its expiry wake.
+		if (closed) this.ctx.waitUntil(this.#scheduleAlarm());
 		if (closed) {
 			const done = getRun(this.#db, run, this.#idleMinutes());
 			// Each registry is named for its workspace (`registryFor` in the app).
@@ -2586,29 +2597,39 @@ export class RegistryDO extends DurableObject {
 
 	// Runs, for the Runs page and the Overview. Runs cut short and never reported are closed first.
 
+	/** Expire interrupted runs inside the caller's synchronous write, queueing their Track outcome. */
+	#expireRunsInWrite(now: number): PendingTrackReport[] {
+		return expireRuns(this.#db, now).flatMap((expired) => {
+			if (!expired.trackReport) return [];
+			const finish: Required<RunFinish> = {
+				status: "interrupted",
+				error: "The run did not report back",
+				steps: 0,
+				inputTokens: 0,
+				outputTokens: 0,
+				cachedInputTokens: 0,
+				cost: null,
+				endedAt: now,
+			};
+			const report = this.#queueTrackReport(
+				trackFinishReport(expired.id, expired.trackReport, expired.startedAt, finish, now),
+				now,
+			);
+			return report ? [report] : [];
+		});
+	}
+
+	/** Expire interrupted runs outside run-history reads, and publish the outcomes that queued. */
+	#sweepExpiredRuns(): void {
+		const reports = this.#write(() => this.#expireRunsInWrite(Date.now()));
+		this.#publishTrackReports(...reports);
+	}
+
 	/** Reads runs after expiring interrupted ones, and reports their interruption to Track. */
 	#withExpiredRuns<T>(read: () => T): T {
 		let reports: PendingTrackReport[] = [];
 		const result = this.#write(() => {
-			const now = Date.now();
-			reports = expireRuns(this.#db, now).flatMap((expired) => {
-				if (!expired.trackReport) return [];
-				const finish: Required<RunFinish> = {
-					status: "interrupted",
-					error: "The run did not report back",
-					steps: 0,
-					inputTokens: 0,
-					outputTokens: 0,
-					cachedInputTokens: 0,
-					cost: null,
-					endedAt: now,
-				};
-				const report = this.#queueTrackReport(
-					trackFinishReport(expired.id, expired.trackReport, expired.startedAt, finish, now),
-					now,
-				);
-				return report ? [report] : [];
-			});
+			reports = this.#expireRunsInWrite(Date.now());
 			return read();
 		});
 		this.#publishTrackReports(...reports);
@@ -3758,6 +3779,7 @@ export class RegistryDO extends DurableObject {
 	}
 
 	async #maintainRegistry(): Promise<void> {
+		this.#sweepExpiredRuns();
 		await this.#runSchedules();
 		await this.#runReviews();
 		const due = dueScans(this.#db, Date.now(), SCANS_PER_ALARM);
@@ -4053,6 +4075,7 @@ export class RegistryDO extends DurableObject {
 			nextScanAt(this.#db),
 			nextScheduleAt(this.#db),
 			nextReviewAt(this.#db),
+			nextRunExpiryAt(this.#db),
 			nextDestroyAt(this.#db),
 			nextTrackReportAt(this.#db),
 		].filter((at) => at !== null);
