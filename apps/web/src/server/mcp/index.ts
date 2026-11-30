@@ -2,15 +2,31 @@ import { createMcpHandler } from "@modelcontextprotocol/server";
 import { createDpopReplayStore } from "better-auth/oauth2";
 import type { JWTPayload } from "jose";
 import { isAdmin } from "#/lib/roles";
-import { db, getAuth, mcpResource } from "../auth";
+import { db, externalMcpResource, getAuth, mcpResource } from "../auth";
 import { MCP_RUN_SCOPE, MCP_SCOPE } from "../auth/config";
+import { hasConsent } from "../auth/grants";
 import { demoEnabled } from "../demo/mode";
 import { conversationFor, registryFor } from "../registry";
 import { listWorkspaces, workspaceIdsOf } from "../workspaces";
 import { protectResource } from "./protect";
-import { type AgentsAccess, createAgentsServer } from "./tools";
+import type { AgentsAccess } from "./tools";
+import { createAgentsServer } from "./tools";
 
 const MCP_PATH = "/mcp";
+
+/** Metadata for the operator MCP endpoint, scoped so clients do not copy the external scope here. */
+export function mcpProtectedMetadata(request: Request): Response | null {
+	if (!mcpResource || !externalMcpResource) return null;
+	const url = new URL(request.url);
+	if (url.pathname !== "/.well-known/oauth-protected-resource/mcp") return null;
+	const issuer = new URL(mcpResource).origin;
+	return Response.json({
+		resource: mcpResource,
+		authorization_servers: [`${issuer}/api/auth`],
+		bearer_methods_supported: ["header"],
+		scopes_supported: [MCP_SCOPE, MCP_RUN_SCOPE],
+	});
+}
 
 export function isMcpRequest(url: URL): boolean {
 	return url.pathname === MCP_PATH;
@@ -79,6 +95,13 @@ function protect(resource: string) {
 					challengeScopes: [MCP_SCOPE, MCP_RUN_SCOPE, "offline_access"],
 					jwks: () => getAuth().api.getJwks(),
 					dpopReplayStore: createDpopReplayStore(internalAdapter),
+					stillGranted: ({ sub, consent_id: consentId }) => {
+						// Production keeps the pre-facade operator token behavior until EXTERNAL_MCP is on.
+						if (!externalMcpResource) return Promise.resolve(true);
+						return typeof sub === "string" && typeof consentId === "string"
+							? hasConsent(db, sub, consentId, MCP_SCOPE)
+							: Promise.resolve(false);
+					},
 				},
 				serve,
 			);
@@ -91,7 +114,7 @@ function protect(resource: string) {
  * What a caller reaches: every workspace the user is in, each found through D1 first. `askedVia`
  * is the OAuth client the token was issued to, recorded with each outside task it starts.
  */
-function accessFor(userId: string, askedVia: string): AgentsAccess {
+export function accessFor(userId: string, askedVia: string): AgentsAccess {
 	const membershipsIn = async (workspace: string | undefined) =>
 		(await workspaceIdsOf(db, userId)).filter(
 			(membership) => workspace === undefined || membership.slug === workspace,

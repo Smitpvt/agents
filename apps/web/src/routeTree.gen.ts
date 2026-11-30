@@ -24,6 +24,7 @@ import { Route as WorkspaceSettingsRouteImport } from './routes/$workspace/setti
 import { Route as InviteIndexRouteImport } from './routes/invite.index'
 import { Route as InviteInvitationIdRouteImport } from './routes/invite.$invitationId'
 import { Route as OauthConsentRouteImport } from './routes/oauth.consent'
+import { Route as OauthWorkspaceRouteImport } from './routes/oauth.workspace'
 import { Route as SettingsAccountRouteImport } from './routes/settings.account'
 import { Route as WorkspaceAgentsIndexRouteImport } from './routes/$workspace/agents.index'
 import { Route as WorkspaceAgentsAgentIdRouteImport } from './routes/$workspace/agents.$agentId'
@@ -135,6 +136,11 @@ const InviteInvitationIdRoute = InviteInvitationIdRouteImport.update({
 const OauthConsentRoute = OauthConsentRouteImport.update({
   id: '/oauth/consent',
   path: '/oauth/consent',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const OauthWorkspaceRoute = OauthWorkspaceRouteImport.update({
+  id: '/oauth/workspace',
+  path: '/oauth/workspace',
   getParentRoute: () => rootRouteImport,
 } as any)
 const SettingsAccountRoute = SettingsAccountRouteImport.update({
@@ -347,6 +353,7 @@ export interface FileRoutesByFullPath {
   '/$workspace/settings': typeof WorkspaceSettingsRouteWithChildren
   '/invite/$invitationId': typeof InviteInvitationIdRoute
   '/oauth/consent': typeof OauthConsentRoute
+  '/oauth/workspace': typeof OauthWorkspaceRoute
   '/settings/account': typeof SettingsAccountRoute
   '/$workspace/': typeof WorkspaceIndexRoute
   '/invite/': typeof InviteIndexRoute
@@ -398,6 +405,7 @@ export interface FileRoutesByTo {
   '/$workspace/memory': typeof WorkspaceMemoryRoute
   '/invite/$invitationId': typeof InviteInvitationIdRoute
   '/oauth/consent': typeof OauthConsentRoute
+  '/oauth/workspace': typeof OauthWorkspaceRoute
   '/settings/account': typeof SettingsAccountRoute
   '/$workspace': typeof WorkspaceIndexRoute
   '/invite': typeof InviteIndexRoute
@@ -453,6 +461,7 @@ export interface FileRoutesById {
   '/$workspace/settings': typeof WorkspaceSettingsRouteWithChildren
   '/invite/$invitationId': typeof InviteInvitationIdRoute
   '/oauth/consent': typeof OauthConsentRoute
+  '/oauth/workspace': typeof OauthWorkspaceRoute
   '/settings/account': typeof SettingsAccountRoute
   '/$workspace/': typeof WorkspaceIndexRoute
   '/invite/': typeof InviteIndexRoute
@@ -509,6 +518,7 @@ export interface FileRouteTypes {
     | '/$workspace/settings'
     | '/invite/$invitationId'
     | '/oauth/consent'
+    | '/oauth/workspace'
     | '/settings/account'
     | '/$workspace/'
     | '/invite/'
@@ -560,6 +570,7 @@ export interface FileRouteTypes {
     | '/$workspace/memory'
     | '/invite/$invitationId'
     | '/oauth/consent'
+    | '/oauth/workspace'
     | '/settings/account'
     | '/$workspace'
     | '/invite'
@@ -614,6 +625,7 @@ export interface FileRouteTypes {
     | '/$workspace/settings'
     | '/invite/$invitationId'
     | '/oauth/consent'
+    | '/oauth/workspace'
     | '/settings/account'
     | '/$workspace/'
     | '/invite/'
@@ -663,6 +675,7 @@ export interface RootRouteChildren {
   ResetPasswordRoute: typeof ResetPasswordRoute
   InviteInvitationIdRoute: typeof InviteInvitationIdRoute
   OauthConsentRoute: typeof OauthConsentRoute
+  OauthWorkspaceRoute: typeof OauthWorkspaceRoute
   SettingsAccountRoute: typeof SettingsAccountRoute
   InviteIndexRoute: typeof InviteIndexRoute
   ApiAuthSplatRoute: typeof ApiAuthSplatRoute
@@ -783,6 +796,13 @@ declare module '@tanstack/react-router' {
       path: '/oauth/consent'
       fullPath: '/oauth/consent'
       preLoaderRoute: typeof OauthConsentRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/oauth/workspace': {
+      id: '/oauth/workspace'
+      path: '/oauth/workspace'
+      fullPath: '/oauth/workspace'
+      preLoaderRoute: typeof OauthWorkspaceRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/settings/account': {
@@ -1150,6 +1170,7 @@ const rootRouteChildren: RootRouteChildren = {
   ResetPasswordRoute: ResetPasswordRoute,
   InviteInvitationIdRoute: InviteInvitationIdRoute,
   OauthConsentRoute: OauthConsentRoute,
+  OauthWorkspaceRoute: OauthWorkspaceRoute,
   SettingsAccountRoute: SettingsAccountRoute,
   InviteIndexRoute: InviteIndexRoute,
   ApiAuthSplatRoute: ApiAuthSplatRoute,

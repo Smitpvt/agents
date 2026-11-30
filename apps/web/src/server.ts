@@ -5,7 +5,12 @@ import { handleChatRequest, isChatRequest } from "./server/chat";
 import { pruneExpired } from "./server/db/prune";
 import { demoEnabled } from "./server/demo/mode";
 import { retryErasures } from "./server/erasure";
-import { handleMcpRequest, isMcpRequest } from "./server/mcp";
+import { handleMcpRequest, isMcpRequest, mcpProtectedMetadata } from "./server/mcp";
+import {
+	externalMcpMetadata,
+	handleExternalMcpRequest,
+	isExternalMcpRequest,
+} from "./server/mcp/external";
 import { moveWorkspaces } from "./server/move";
 import { newNonce, withSecurityHeaders } from "./server/security-headers";
 import { retryWorkspaceDeletions } from "./server/workspace-deletion";
@@ -33,9 +38,15 @@ function notSetUp() {
 	);
 }
 
-function route(request: Request, nonce: string): Response | Promise<Response> {
+async function route(request: Request, nonce: string): Promise<Response> {
 	if (!env.DB || !env.BETTER_AUTH_SECRET) return notSetUp();
 	const url = new URL(request.url);
+	// Outside AI clients use only this curated read-only façade; cookies never apply.
+	if (isExternalMcpRequest(url)) return handleExternalMcpRequest(request);
+	const externalMetadata = externalMcpMetadata(request);
+	if (externalMetadata) return externalMetadata;
+	const operatorMetadata = mcpProtectedMetadata(request);
+	if (operatorMetadata) return operatorMetadata;
 	// Agents that read Agents sign in with OAuth and call here; no cookies, and no TanStack Start.
 	if (isMcpRequest(url)) return handleMcpRequest(request);
 	if (OAUTH_DISCOVERY.test(url.pathname)) return handleAuthRequest(request);

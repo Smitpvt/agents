@@ -1,0 +1,414 @@
+import {
+	Client,
+	StreamableHTTPClientTransport,
+	UnauthorizedError,
+} from "@modelcontextprotocol/client";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { createWorkspace, signUp } from "./accounts";
+import { startAgents } from "./agents-worker";
+import { authApi, connectAgent, MemoryProvider, redirectUrl } from "./mcp-client";
+
+// The staging-gated external façade end to end: discovery, workspace-pinned consent,
+// curated read-only tools, cross-workspace refusal and mixed-scope authorization refusal.
+
+const origin = "https://agents-external.test";
+let agents: Awaited<ReturnType<typeof startAgents>>;
+
+beforeAll(async () => {
+	agents = await startAgents(origin, { settings: { EXTERNAL_MCP: "1" } });
+});
+
+afterAll(async () => {
+	await agents?.dispose();
+});
+
+function mergeCookies(base: string, setCookies: string[]): string {
+	const jar = new Map<string, string>();
+	for (const part of base.split(";")) {
+		const [name, ...value] = part.trim().split("=");
+		if (name) jar.set(name, value.join("="));
+	}
+	for (const header of setCookies) {
+		const [first] = header.split(";");
+		const [name, ...value] = (first ?? "").trim().split("=");
+		if (name) jar.set(name, value.join("="));
+	}
+	return Array.from(jar, ([name, value]) => `${name}=${value}`).join("; ");
+}
+
+async function connectExternal(cookie: string, workspaceId: string) {
+	const provider = new MemoryProvider();
+	const transport = () =>
+		new StreamableHTTPClientTransport(new URL(`${origin}/mcp/external`), {
+			authProvider: provider,
+			fetch: agents.fetch,
+		});
+	const client = new Client({ name: "external-test", version: "1.0.0" });
+	await expect(client.connect(transport())).rejects.toBeInstanceOf(UnauthorizedError);
+	const authorize = provider.authorizationUrl;
+	if (!authorize) throw new Error("The client was never sent to authorize");
+	expect(authorize.searchParams.get("resource")).toBe(`${origin}/mcp/external`);
+	expect(authorize.searchParams.get("scope")).toContain("agents:external-read");
+	const toWorkspace = await agents.fetch(authorize, { headers: { cookie } });
+	expect(toWorkspace.status).toBe(200);
+	const choose = new URL(((await toWorkspace.json()) as { url: string }).url, origin);
+	expect(choose.pathname).toBe("/oauth/workspace");
+	const active = await authApi(agents, origin, "/organization/set-active", cookie, {
+		organizationId: workspaceId,
+	});
+	const continuedCookie = mergeCookies(cookie, active.headers.getSetCookie());
+	const continued = await authApi(agents, origin, "/oauth2/continue", continuedCookie, {
+		postLogin: true,
+		oauth_query: choose.search.slice(1),
+	});
+	const consent = new URL(((await continued.json()) as { url: string }).url, origin);
+	expect(consent.pathname).toBe("/oauth/consent");
+	const decision = await authApi(agents, origin, "/oauth2/consent", continuedCookie, {
+		accept: true,
+		oauth_query: consent.search.slice(1),
+	});
+	const callback = new URL(((await decision.json()) as { url: string }).url);
+	expect(`${callback.origin}${callback.pathname}`).toBe(redirectUrl);
+	await transport().finishAuth(callback.searchParams);
+	await client.connect(transport());
+	return { client, provider };
+}
+
+describe("the read-only external MCP façade", () => {
+	it("discovers, consents to one workspace, exposes only curated reads and refuses writes", async () => {
+		const owner = await signUp(agents, origin, "external-owner");
+		const workspaceId = await createWorkspace(agents, origin, owner.headers, "approved-space");
+		await createWorkspace(agents, origin, owner.headers, "other-space");
+
+		const metadata = await agents.fetch(
+			`${origin}/.well-known/oauth-protected-resource/mcp/external`,
+		);
+		expect(metadata.status).toBe(200);
+		expect(await metadata.json()).toMatchObject({
+			resource: `${origin}/mcp/external`,
+			authorization_servers: [`${origin}/api/auth`],
+			scopes_supported: ["agents:external-read"],
+		});
+		const operatorMetadata = await agents.fetch(
+			`${origin}/.well-known/oauth-protected-resource/mcp`,
+		);
+		expect(operatorMetadata.status).toBe(200);
+		const operatorScopes = ((await operatorMetadata.json()) as { scopes_supported?: string[] })
+			.scopes_supported;
+		expect(operatorScopes).toEqual(["agents", "agents:run"]);
+		expect(operatorScopes).not.toContain("agents:external-read");
+
+		const unauthenticated = await agents.fetch(`${origin}/mcp/external`, {
+			method: "POST",
+			headers: {
+				"content-type": "application/json",
+				accept: "application/json, text/event-stream",
+			},
+			body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+		});
+		expect(unauthenticated.status).toBe(401);
+
+		const { client, provider } = await connectExternal(owner.headers.cookie, workspaceId);
+		const { tools } = await client.listTools();
+		expect(tools.map((tool) => tool.name).sort()).toEqual(["get_run", "list_workspaces"]);
+		const listed = (await client.callTool({ name: "list_workspaces", arguments: {} }))
+			.structuredContent as { workspaces: { slug: string }[] };
+		expect(listed.workspaces).toEqual([
+			expect.objectContaining({ slug: "approved-space", role: "owner" }),
+		]);
+
+		const crossWorkspace = await client.callTool({
+			name: "get_run",
+			arguments: { workspace: "other-space", runId: "missing-run" },
+		});
+		expect(crossWorkspace.isError).toBe(true);
+		expect(JSON.stringify(crossWorkspace.content)).toContain(
+			"not approved for this external MCP grant",
+		);
+		await expect(
+			client.callTool({
+				name: "run_agent",
+				arguments: { workspace: "approved-space", agent: "a", task: "x", requestId: "r" },
+			}),
+		).rejects.toThrow();
+
+		const rows = await agents.db
+			.prepare("SELECT tool, outcome, workspace_slug FROM external_mcp_audit WHERE client_id = ?")
+			.bind(provider.client?.client_id ?? "")
+			.all<{ tool: string; outcome: string; workspace_slug: string | null }>();
+		expect(rows.results).toEqual(
+			expect.arrayContaining([
+				expect.objectContaining({ tool: "list_workspaces", outcome: "success" }),
+				expect.objectContaining({
+					tool: "get_run",
+					outcome: "refused",
+					workspace_slug: "other-space",
+				}),
+				expect.objectContaining({
+					tool: "run_agent",
+					outcome: "refused",
+					workspace_slug: "approved-space",
+				}),
+			]),
+		);
+
+		const reconnected = new Client({ name: "external-reconnect-test", version: "1.0.0" });
+		await reconnected.connect(
+			new StreamableHTTPClientTransport(new URL(`${origin}/mcp/external`), {
+				authProvider: provider,
+				fetch: agents.fetch,
+			}),
+		);
+		expect((await reconnected.listTools()).tools.map((tool) => tool.name).sort()).toEqual([
+			"get_run",
+			"list_workspaces",
+		]);
+		await reconnected.close();
+
+		const refreshed = await agents.fetch(`${origin}/api/auth/oauth2/token`, {
+			method: "POST",
+			headers: { "content-type": "application/x-www-form-urlencoded", origin },
+			body: new URLSearchParams({
+				grant_type: "refresh_token",
+				client_id: provider.client?.client_id ?? "",
+				refresh_token: provider.savedTokens?.refresh_token ?? "",
+				resource: `${origin}/mcp/external`,
+			}),
+		});
+		expect(refreshed.status).toBe(200);
+		const renewed = (await refreshed.json()) as { access_token?: string };
+		const renewedCall = await agents.fetch(`${origin}/mcp/external`, {
+			method: "POST",
+			headers: {
+				authorization: `Bearer ${renewed.access_token}`,
+				"content-type": "application/json",
+				accept: "application/json, text/event-stream",
+			},
+			body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+		});
+		expect(renewedCall.status).toBe(200);
+
+		await agents.db
+			.prepare("DELETE FROM oauth_consent WHERE client_id = ? AND user_id = ?")
+			.bind(provider.client?.client_id ?? "", owner.userId)
+			.run();
+		const revoked = await agents.fetch(`${origin}/mcp/external`, {
+			method: "POST",
+			headers: {
+				authorization: `Bearer ${provider.savedTokens?.access_token}`,
+				"content-type": "application/json",
+				accept: "application/json, text/event-stream",
+			},
+			body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+		});
+		expect(revoked.status).toBe(401);
+		await client.close();
+	});
+
+	it("checks operator grant revocation on /mcp while the gate is on", async () => {
+		const owner = await signUp(agents, origin, "operator-revoke-owner");
+		const provider = new MemoryProvider();
+		const operator = await connectAgent(agents, origin, owner.headers.cookie, provider);
+		expect((await operator.listTools()).tools.length).toBeGreaterThan(0);
+		await operator.close();
+
+		await agents.db
+			.prepare("DELETE FROM oauth_consent WHERE client_id = ? AND user_id = ?")
+			.bind(provider.client?.client_id ?? "", owner.userId)
+			.run();
+		const revoked = await agents.fetch(`${origin}/mcp`, {
+			method: "POST",
+			headers: {
+				authorization: `Bearer ${provider.savedTokens?.access_token}`,
+				"content-type": "application/json",
+				accept: "application/json, text/event-stream",
+			},
+			body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+		});
+		expect(revoked.status).toBe(401);
+	});
+
+	it("refuses mixed operator and external scopes at authorize time", async () => {
+		const owner = await signUp(agents, origin, "mixed-owner");
+		const provider = new MemoryProvider();
+		const transport = new StreamableHTTPClientTransport(new URL(`${origin}/mcp/external`), {
+			authProvider: provider,
+			fetch: agents.fetch,
+		});
+		const client = new Client({ name: "mixed-scope-test", version: "1.0.0" });
+		await expect(client.connect(transport)).rejects.toBeInstanceOf(UnauthorizedError);
+		if (!provider.client) throw new Error("registration did not happen");
+		const mixed = new URL(`${origin}/api/auth/oauth2/authorize`);
+		mixed.search = new URLSearchParams({
+			response_type: "code",
+			client_id: provider.client.client_id,
+			redirect_uri: redirectUrl,
+			scope: "openid offline_access agents agents:external-read",
+			resource: `${origin}/mcp/external`,
+			code_challenge: "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ",
+			code_challenge_method: "S256",
+			state: "mixed",
+		}).toString();
+		const response = await agents.fetch(mixed, {
+			headers: { cookie: owner.headers.cookie },
+			redirect: "manual",
+		});
+		expect(response.status).toBe(400);
+		expect(await response.json()).toMatchObject({
+			message: "External read access cannot be combined with operator access",
+		});
+
+		const baseParameters = new URLSearchParams({
+			response_type: "code",
+			client_id: provider.client.client_id,
+			redirect_uri: redirectUrl,
+			scope: "openid offline_access agents agents:external-read",
+			resource: `${origin}/mcp`,
+			code_challenge: "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ",
+			code_challenge_method: "S256",
+			state: "mixed-post",
+		});
+		const posted = await agents.fetch(`${origin}/api/auth/oauth2/authorize?scope=openid`, {
+			method: "POST",
+			headers: {
+				cookie: owner.headers.cookie,
+				origin,
+				"content-type": "application/x-www-form-urlencoded",
+			},
+			body: baseParameters,
+			redirect: "manual",
+		});
+		expect(posted.status).toBe(400);
+		expect(await posted.json()).toMatchObject({
+			message: "External read access cannot be combined with operator access",
+		});
+
+		const noScope = new URL(`${origin}/api/auth/oauth2/authorize`);
+		noScope.search = new URLSearchParams({
+			response_type: "code",
+			client_id: provider.client.client_id,
+			redirect_uri: redirectUrl,
+			resource: `${origin}/mcp`,
+			code_challenge: "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ",
+			code_challenge_method: "S256",
+			state: "mixed-default",
+		}).toString();
+		const defaulted = await agents.fetch(noScope, {
+			headers: { cookie: owner.headers.cookie },
+			redirect: "manual",
+		});
+		expect(defaulted.status).toBe(400);
+		expect(await defaulted.json()).toMatchObject({
+			message: "External read access cannot be combined with operator access",
+		});
+		await client.close();
+	});
+
+	it("audits bounded hidden calls after the workspace quota is used up", async () => {
+		const owner = await signUp(agents, origin, "quota-owner");
+		const workspaceId = await createWorkspace(agents, origin, owner.headers, "quota-space");
+		const { client, provider } = await connectExternal(owner.headers.cookie, workspaceId);
+		const tooLarge = JSON.stringify({
+			jsonrpc: "2.0",
+			id: 1,
+			method: "tools/list",
+			padding: "x".repeat(1024 * 1024),
+		});
+		const large = await agents.fetch(`${origin}/mcp/external`, {
+			method: "POST",
+			headers: {
+				authorization: `Bearer ${provider.savedTokens?.access_token}`,
+				"content-type": "application/json",
+				accept: "application/json, text/event-stream",
+			},
+			body: tooLarge,
+		});
+		expect(large.status).toBe(413);
+
+		for (let n = 0; n < 30; n++) {
+			const listed = await client.callTool({ name: "list_workspaces", arguments: {} });
+			expect(listed.isError).not.toBe(true);
+		}
+		const over = await client.callTool({ name: "list_workspaces", arguments: {} });
+		expect(over.isError).toBe(true);
+
+		const hidden = Array.from({ length: 12 }, (_, n) => ({
+			jsonrpc: "2.0",
+			id: n + 100,
+			method: "tools/call",
+			params: { name: `quota-hidden-${n}`, arguments: { workspace: "quota-space" } },
+		}));
+		const batch = await agents.fetch(`${origin}/mcp/external`, {
+			method: "POST",
+			headers: {
+				authorization: `Bearer ${provider.savedTokens?.access_token}`,
+				"content-type": "application/json",
+				accept: "application/json, text/event-stream",
+			},
+			body: JSON.stringify(hidden),
+		});
+		expect(batch.status).toBeLessThan(500);
+		const rows = await agents.db
+			.prepare(
+				"SELECT count(*) AS n FROM external_mcp_audit WHERE client_id = ? AND tool LIKE 'quota-hidden-%'",
+			)
+			.bind(provider.client?.client_id ?? "")
+			.first<{ n: number }>();
+		expect(rows?.n).toBe(10);
+		await client.close();
+	});
+
+	it("prunes external MCP audit rows after thirty days", async () => {
+		const now = Date.now();
+		const day = 24 * 60 * 60 * 1000;
+		for (const [id, createdAt] of [
+			["audit-old", now - 31 * day],
+			["audit-new", now - 2 * day],
+		] as const) {
+			await agents.db
+				.prepare(
+					"INSERT INTO external_mcp_audit(id,user_id,client_id,consent_id,workspace_slug,tool,input_hash,outcome,created_at,finished_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
+				)
+				.bind(
+					id,
+					"user",
+					"client",
+					"consent",
+					"space",
+					"list_workspaces",
+					"0".repeat(64),
+					"success",
+					createdAt,
+					createdAt,
+				)
+				.run();
+		}
+
+		await agents.runScheduled();
+
+		const rows = await agents.db
+			.prepare(
+				"SELECT id FROM external_mcp_audit WHERE id IN ('audit-old','audit-new') ORDER BY id",
+			)
+			.all<{ id: string }>();
+		expect(rows.results).toEqual([{ id: "audit-new" }]);
+	});
+
+	it("stays closed without the staging gate", async () => {
+		const offOrigin = "https://agents-external-off.test";
+		const off = await startAgents(offOrigin);
+		try {
+			const endpoint = await off.fetch(`${offOrigin}/mcp/external`, {
+				method: "POST",
+				headers: {
+					"content-type": "application/json",
+					accept: "application/json, text/event-stream",
+				},
+				body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+			});
+			expect(endpoint.status).toBe(404);
+		} finally {
+			await off.dispose();
+		}
+	});
+});
